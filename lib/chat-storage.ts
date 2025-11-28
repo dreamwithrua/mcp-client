@@ -7,11 +7,19 @@ export interface Attachment {
   data: string; // base64 encoded
 }
 
+export interface FunctionCall {
+  name: string;
+  arguments: Record<string, unknown>;
+  result?: unknown;
+  error?: string;
+}
+
 export interface Message {
   id: string;
   role: 'user' | 'assistant';
   content: string;
   attachments?: Attachment[];
+  functionCalls?: FunctionCall[];
 }
 
 export interface Project {

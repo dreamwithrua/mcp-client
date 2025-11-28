@@ -1,13 +1,16 @@
 'use client';
 
 import { useState, useEffect, useRef } from 'react';
-import { Send, Bot, User, History, Paperclip, X, File, Trash2 } from 'lucide-react';
+import { Send, Bot, User, History, Paperclip, X, File, Trash2, Server, Settings, Wrench } from 'lucide-react';
 import { Streamdown } from 'streamdown';
 import ChatHistorySidebar from '@/components/ChatHistorySidebar';
 import ProjectSelector from '@/components/ProjectSelector';
+import FunctionCallCard from '@/components/FunctionCallCard';
+import { useMCP } from '@/contexts/MCPContext';
 import {
   type Message,
   type Attachment,
+  type FunctionCall,
   type ChatSession,
   type Project,
   loadChatSessions,
@@ -33,6 +36,28 @@ export default function Home() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const [isMigrating, setIsMigrating] = useState(true);
+  const [enabledMCPServers, setEnabledMCPServers] = useState<Set<string>>(new Set());
+  const [isMCPToolsOpen, setIsMCPToolsOpen] = useState(false);
+  const mcpToolsRef = useRef<HTMLDivElement>(null);
+  
+  // MCP Context
+  const { servers } = useMCP();
+
+  // Close MCP tools panel when clicking outside
+  useEffect(() => {
+    const handleClickOutside = (event: MouseEvent) => {
+      if (mcpToolsRef.current && !mcpToolsRef.current.contains(event.target as Node)) {
+        setIsMCPToolsOpen(false);
+      }
+    };
+
+    if (isMCPToolsOpen) {
+      document.addEventListener('mousedown', handleClickOutside);
+      return () => {
+        document.removeEventListener('mousedown', handleClickOutside);
+      };
+    }
+  }, [isMCPToolsOpen]);
 
   // Load sessions from Supabase on mount and migrate from localStorage if needed
   useEffect(() => {
@@ -252,6 +277,7 @@ export default function Home() {
       if (selectedFiles.length > 0) {
         const formData = new FormData();
         formData.append('messages', JSON.stringify(messagesToSend));
+        formData.append('enabledMCPServers', JSON.stringify(Array.from(enabledMCPServers)));
         selectedFiles.forEach((file, index) => {
           formData.append(`file_${index}`, JSON.stringify(file));
         });
@@ -260,6 +286,7 @@ export default function Home() {
       } else {
         requestBody = JSON.stringify({
           messages: messagesToSend,
+          enabledMCPServers: Array.from(enabledMCPServers),
         });
         headers = {
           'Content-Type': 'application/json',
@@ -284,6 +311,8 @@ export default function Home() {
       }
 
       let accumulatedText = '';
+      const accumulatedFunctionCalls: Array<{ id?: string; name: string; arguments: Record<string, unknown> }> = [];
+      const accumulatedFunctionResults: Map<string, { error?: string; images?: unknown[]; result?: unknown; text?: string }> = new Map(); // id -> result
 
       while (true) {
         const { done, value } = await reader.read();
@@ -304,14 +333,93 @@ export default function Home() {
               const parsed = JSON.parse(data);
               if (parsed.text) {
                 accumulatedText += parsed.text;
-                setMessages((prev) =>
-                  prev.map((msg) =>
-                    msg.id === assistantId
-                      ? { ...msg, content: accumulatedText }
-                      : msg
-                  )
-                );
               }
+              if (parsed.functionCalls && Array.isArray(parsed.functionCalls)) {
+                // Merge function calls, avoiding duplicates
+                for (const fc of parsed.functionCalls) {
+                  const existingIndex = accumulatedFunctionCalls.findIndex(
+                    (existing) => existing.id === fc.id || 
+                    (existing.name === fc.name && 
+                     JSON.stringify(existing.arguments) === JSON.stringify(fc.arguments))
+                  );
+                  if (existingIndex === -1) {
+                    accumulatedFunctionCalls.push(fc);
+                  } else {
+                    // Update existing with ID if available
+                    if (fc.id && !accumulatedFunctionCalls[existingIndex].id) {
+                      accumulatedFunctionCalls[existingIndex].id = fc.id;
+                    }
+                  }
+                }
+              }
+              
+              // Handle function results
+              if (parsed.functionResults && Array.isArray(parsed.functionResults)) {
+                for (const fr of parsed.functionResults) {
+                  if (fr.id) {
+                    accumulatedFunctionResults.set(fr.id, fr.response);
+                  }
+                }
+              }
+              
+              // Update message with text, function calls, and results
+              setMessages((prev) =>
+                prev.map((msg) => {
+                  if (msg.id !== assistantId) return msg;
+                  
+                  // Merge function calls with their results
+                  const functionCallsWithResults = accumulatedFunctionCalls.length > 0 
+                    ? accumulatedFunctionCalls.map((fc) => {
+                        const result = fc.id ? accumulatedFunctionResults.get(fc.id) : null;
+                        const functionCall: FunctionCall = {
+                          name: fc.name,
+                          arguments: fc.arguments,
+                        };
+                        
+                        // Add result or error
+                        if (result) {
+                          if (result.error) {
+                            functionCall.error = typeof result.error === 'string' 
+                              ? result.error 
+                              : JSON.stringify(result.error);
+                          } else if (result.images && Array.isArray(result.images)) {
+                            // Store images in result
+                            functionCall.result = result;
+                          } else {
+                            functionCall.result = result.result || result.text || result;
+                          }
+                        }
+                        
+                        return functionCall;
+                      })
+                    : undefined;
+                  
+                  // Extract images from function results to attachments
+                  const imagesFromResults: Attachment[] = [];
+                  for (const fr of Array.from(accumulatedFunctionResults.values())) {
+                    if (fr && typeof fr === 'object' && 'images' in fr && Array.isArray(fr.images)) {
+                      for (const img of fr.images) {
+                        if (img && typeof img === 'object' && 'data' in img) {
+                          imagesFromResults.push({
+                            name: `generated-image-${Date.now()}.png`,
+                            type: (img as { mimeType?: string }).mimeType || 'image/png',
+                            size: 0,
+                            data: (img as { data: string }).data,
+                          });
+                        }
+                      }
+                    }
+                  }
+                  
+                  return {
+                    ...msg,
+                    content: accumulatedText,
+                    functionCalls: functionCallsWithResults,
+                    attachments: imagesFromResults.length > 0 ? imagesFromResults : msg.attachments,
+                  };
+                })
+              );
+              
               if (parsed.error) {
                 throw new Error(parsed.error);
               }
@@ -586,6 +694,89 @@ export default function Home() {
               projects={projects}
               onProjectChange={handleProjectChange}
             />
+            {/* MCP Tools Toggle */}
+            <div className="relative" ref={mcpToolsRef}>
+              <button
+                onClick={() => setIsMCPToolsOpen(!isMCPToolsOpen)}
+                className={`hidden md:flex items-center gap-2 px-3 py-1.5 rounded-lg transition-colors text-sm ${
+                  enabledMCPServers.size > 0
+                    ? 'bg-primary/10 text-primary hover:bg-primary/20'
+                    : 'hover:bg-muted'
+                }`}
+                title="MCP 도구 설정"
+              >
+                <Wrench className="w-4 h-4" />
+                <span>도구</span>
+                {enabledMCPServers.size > 0 && (
+                  <span className="text-xs bg-primary text-primary-foreground rounded-full px-1.5 py-0.5">
+                    {enabledMCPServers.size}
+                  </span>
+                )}
+              </button>
+              {isMCPToolsOpen && (
+                <div className="absolute right-0 top-full mt-2 w-64 bg-background border border-border rounded-lg shadow-lg z-50 p-3">
+                  <div className="flex items-center justify-between mb-3">
+                    <h3 className="text-sm font-semibold">MCP 도구 활성화</h3>
+                    <button
+                      onClick={() => setIsMCPToolsOpen(false)}
+                      className="text-muted-foreground hover:text-foreground"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                  <div className="space-y-2 max-h-64 overflow-y-auto">
+                    {servers.filter((s) => s.status.connected && s.tools && s.tools.length > 0).length === 0 ? (
+                      <p className="text-xs text-muted-foreground text-center py-4">
+                        연결된 MCP 서버가 없습니다.
+                        <br />
+                        <a href="/mcp" className="text-primary hover:underline">
+                          MCP 서버 관리
+                        </a>
+                        에서 서버를 연결하세요.
+                      </p>
+                    ) : (
+                      servers
+                        .filter((s) => s.status.connected && s.tools && s.tools.length > 0)
+                        .map((server) => (
+                          <label
+                            key={server.config.id}
+                            className="flex items-center gap-2 p-2 rounded hover:bg-muted cursor-pointer"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={enabledMCPServers.has(server.config.id)}
+                              onChange={(e) => {
+                                const newSet = new Set(enabledMCPServers);
+                                if (e.target.checked) {
+                                  newSet.add(server.config.id);
+                                } else {
+                                  newSet.delete(server.config.id);
+                                }
+                                setEnabledMCPServers(newSet);
+                              }}
+                              className="rounded"
+                            />
+                            <div className="flex-1 min-w-0">
+                              <div className="text-sm font-medium truncate">{server.config.name}</div>
+                              <div className="text-xs text-muted-foreground">
+                                {server.tools?.length || 0}개 도구
+                              </div>
+                            </div>
+                          </label>
+                        ))
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+            <a
+              href="/mcp"
+              className="hidden md:flex items-center gap-2 px-3 py-1.5 rounded-lg hover:bg-muted transition-colors text-sm"
+              title="MCP 서버 관리"
+            >
+              <Server className="w-4 h-4" />
+              <span>MCP</span>
+            </a>
             <button
               onClick={() => setIsSidebarOpen(!isSidebarOpen)}
               className="hidden md:flex items-center gap-2 px-3 py-1.5 rounded-lg hover:bg-muted transition-colors text-sm"
@@ -644,14 +835,53 @@ export default function Home() {
                   }`}
                 >
                   {message.role === 'assistant' ? (
-                    <div className="markdown-content text-sm sm:text-base [&_*]:text-foreground [&_p]:my-2 [&_p:first-child]:mt-0 [&_p:last-child]:mb-0 [&_ul]:my-2 [&_ul]:ml-4 [&_ul]:list-disc [&_ol]:my-2 [&_ol]:ml-4 [&_ol]:list-decimal [&_li]:my-1 [&_h1]:text-xl [&_h1]:font-bold [&_h1]:my-3 [&_h1]:mt-4 [&_h2]:text-lg [&_h2]:font-semibold [&_h2]:my-2 [&_h2]:mt-3 [&_h3]:text-base [&_h3]:font-semibold [&_h3]:my-2 [&_a]:text-primary [&_a]:underline [&_a:hover]:no-underline [&_code]:bg-muted-foreground/10 [&_code]:text-foreground [&_code]:px-1.5 [&_code]:py-0.5 [&_code]:rounded [&_code]:text-sm [&_code]:font-mono [&_pre]:bg-muted-foreground/5 [&_pre]:border [&_pre]:border-border [&_pre]:rounded-lg [&_pre]:p-4 [&_pre]:overflow-x-auto [&_pre]:my-3 [&_pre_code]:bg-transparent [&_pre_code]:p-0 [&_blockquote]:border-l-4 [&_blockquote]:border-border [&_blockquote]:pl-4 [&_blockquote]:italic [&_blockquote]:my-3 [&_table]:w-full [&_table]:border-collapse [&_table]:my-3 [&_th]:border [&_th]:border-border [&_th]:px-3 [&_th]:py-2 [&_th]:bg-muted [&_td]:border [&_td]:border-border [&_td]:px-3 [&_td]:py-2">
-                      <Streamdown
-                        parseIncompleteMarkdown={true}
-                        controls={{ code: true, table: false, mermaid: false }}
-                        isAnimating={isLoading && message.id === messages[messages.length - 1]?.id}
-                      >
-                        {message.content || '...'}
-                      </Streamdown>
+                    <div className="space-y-2">
+                      {message.functionCalls && message.functionCalls.length > 0 && (
+                        <div className="space-y-2">
+                          {message.functionCalls.map((fc, idx) => (
+                            <FunctionCallCard key={idx} functionCall={fc} />
+                          ))}
+                        </div>
+                      )}
+                      {message.attachments && message.attachments.length > 0 && (
+                        <div className="flex flex-wrap gap-2 mt-2">
+                          {message.attachments.map((attachment, idx) => (
+                            <div
+                              key={idx}
+                              className="relative rounded-lg overflow-hidden border border-border/50 bg-background/50"
+                            >
+                              {isImageFile(attachment.type) ? (
+                                <img
+                                  src={`data:${attachment.type};base64,${attachment.data}`}
+                                  alt={attachment.name}
+                                  className="max-w-[400px] max-h-[400px] object-contain"
+                                />
+                              ) : (
+                                <div className="flex items-center gap-2 px-3 py-2">
+                                  <File className="w-4 h-4 flex-shrink-0" />
+                                  <div className="min-w-0">
+                                    <p className="text-xs font-medium truncate">
+                                      {attachment.name}
+                                    </p>
+                                    <p className="text-xs text-muted-foreground">
+                                      {formatFileSize(attachment.size)}
+                                    </p>
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      <div className="markdown-content text-sm sm:text-base [&_*]:text-foreground [&_p]:my-2 [&_p:first-child]:mt-0 [&_p:last-child]:mb-0 [&_ul]:my-2 [&_ul]:ml-4 [&_ul]:list-disc [&_ol]:my-2 [&_ol]:ml-4 [&_ol]:list-decimal [&_li]:my-1 [&_h1]:text-xl [&_h1]:font-bold [&_h1]:my-3 [&_h1]:mt-4 [&_h2]:text-lg [&_h2]:font-semibold [&_h2]:my-2 [&_h2]:mt-3 [&_h3]:text-base [&_h3]:font-semibold [&_h3]:my-2 [&_a]:text-primary [&_a]:underline [&_a:hover]:no-underline [&_code]:bg-muted-foreground/10 [&_code]:text-foreground [&_code]:px-1.5 [&_code]:py-0.5 [&_code]:rounded [&_code]:text-sm [&_code]:font-mono [&_pre]:bg-muted-foreground/5 [&_pre]:border [&_pre]:border-border [&_pre]:rounded-lg [&_pre]:p-4 [&_pre]:overflow-x-auto [&_pre]:my-3 [&_pre_code]:bg-transparent [&_pre_code]:p-0 [&_blockquote]:border-l-4 [&_blockquote]:border-border [&_blockquote]:pl-4 [&_blockquote]:italic [&_blockquote]:my-3 [&_table]:w-full [&_table]:border-collapse [&_table]:my-3 [&_th]:border [&_th]:border-border [&_th]:px-3 [&_th]:py-2 [&_th]:bg-muted [&_td]:border [&_td]:border-border [&_td]:px-3 [&_td]:py-2">
+                        <Streamdown
+                          parseIncompleteMarkdown={true}
+                          controls={{ code: true, table: false, mermaid: false }}
+                          isAnimating={isLoading && message.id === messages[messages.length - 1]?.id}
+                        >
+                          {message.content || '...'}
+                        </Streamdown>
+                      </div>
                     </div>
                   ) : (
                     <div className="space-y-2">

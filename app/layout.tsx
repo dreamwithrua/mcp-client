@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
 import "./globals.css";
 import DevTestScript from "@/components/DevTestScript";
+import { MCPProvider } from "@/contexts/MCPContext";
 
 const geistSans = Geist({
   variable: "--font-geist-sans",
@@ -28,7 +29,9 @@ export default function RootLayout({
       <body
         className={`${geistSans.variable} ${geistMono.variable} antialiased`}
       >
-        {children}
+        <MCPProvider>
+          {children}
+        </MCPProvider>
         <DevTestScript />
       </body>
     </html>
